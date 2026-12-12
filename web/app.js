@@ -18,6 +18,14 @@ function esc(str) {
     .replace(/'/g, '&#39;');
 }
 
+// Encodes a value as a JavaScript string literal that is safe inside an inline
+// onclick="..." attribute. esc() alone is not enough there: the browser decodes
+// &#39; back to ' before running the handler, so a name containing a quote
+// (e.g. a mount point like /mnt/bob's) would break out of the string.
+function jsArg(str) {
+  return esc(JSON.stringify(str === null || str === undefined ? '' : String(str)));
+}
+
 function showToast(msg, type = 'info') {
   const container = document.getElementById('toastContainer');
   const el = document.createElement('div');
@@ -360,8 +368,8 @@ function renderShares() {
       </td>
       <td>
         <div class="action-group">
-          <button class="btn btn-outline btn-sm" onclick="editShare('${esc(sh.name)}')">Edit</button>
-          <button class="btn btn-danger btn-sm" onclick="deleteShare('${esc(sh.name)}')">Delete</button>
+          <button class="btn btn-outline btn-sm" onclick="editShare(${jsArg(sh.name)})">Edit</button>
+          <button class="btn btn-danger btn-sm" onclick="deleteShare(${jsArg(sh.name)})">Delete</button>
         </div>
       </td>
     </tr>
@@ -401,10 +409,10 @@ function renderMounts() {
       <td>
         <div class="action-group">
           ${m.mounted
-            ? `<button class="btn btn-outline btn-sm" onclick="toggleMount('${esc(m.mount_point)}', 'unmount')">Unmount</button>`
-            : `<button class="btn btn-success btn-sm" onclick="toggleMount('${esc(m.mount_point)}', 'mount')">Mount</button>`}
-          <button class="btn btn-outline btn-sm" onclick="editMount('${esc(m.mount_point)}')">Edit</button>
-          <button class="btn btn-danger btn-sm" onclick="deleteMount('${esc(m.mount_point)}')">Delete</button>
+            ? `<button class="btn btn-outline btn-sm" onclick="toggleMount(${jsArg(m.mount_point)}, 'unmount')">Unmount</button>`
+            : `<button class="btn btn-success btn-sm" onclick="toggleMount(${jsArg(m.mount_point)}, 'mount')">Mount</button>`}
+          <button class="btn btn-outline btn-sm" onclick="editMount(${jsArg(m.mount_point)})">Edit</button>
+          <button class="btn btn-danger btn-sm" onclick="deleteMount(${jsArg(m.mount_point)})">Delete</button>
         </div>
       </td>
     </tr>
@@ -434,11 +442,11 @@ function renderShareUsers() {
       </td>
       <td>
         <div class="action-group">
-          <button class="btn btn-outline btn-sm" onclick="openShareUserModal('${esc(u.username)}')">Change Password</button>
-          <button class="btn btn-outline btn-sm" onclick="toggleShareUser('${esc(u.username)}', ${!u.enabled})">
+          <button class="btn btn-outline btn-sm" onclick="openShareUserModal(${jsArg(u.username)})">Change Password</button>
+          <button class="btn btn-outline btn-sm" onclick="toggleShareUser(${jsArg(u.username)}, ${!u.enabled})">
             ${u.enabled ? 'Disable' : 'Enable'}
           </button>
-          <button class="btn btn-danger btn-sm" onclick="deleteShareUser('${esc(u.username)}')">Delete</button>
+          <button class="btn btn-danger btn-sm" onclick="deleteShareUser(${jsArg(u.username)})">Delete</button>
         </div>
       </td>
     </tr>
@@ -464,8 +472,8 @@ function renderMountUsers() {
       </td>
       <td>
         <div class="action-group">
-          <button class="btn btn-outline btn-sm" onclick="editMountUser('${esc(mu.name)}')">Edit</button>
-          <button class="btn btn-danger btn-sm" onclick="deleteMountUser('${esc(mu.name)}')">Delete</button>
+          <button class="btn btn-outline btn-sm" onclick="editMountUser(${jsArg(mu.name)})">Edit</button>
+          <button class="btn btn-danger btn-sm" onclick="deleteMountUser(${jsArg(mu.name)})">Delete</button>
         </div>
       </td>
     </tr>
@@ -735,6 +743,10 @@ function editShare(name) {
 
 async function saveShare(e) {
   e.preventDefault();
+  // Fields the form does not show are carried over from the existing share, so that
+  // editing a share does not silently wipe settings made directly in smb.conf.
+  const originalName = document.getElementById('shareOriginalName').value.trim();
+  const existing = originalName ? (state.shares.find(s => s.name === originalName) || {}) : {};
   const payload = {
     original_name: document.getElementById('shareOriginalName').value.trim(),
     create_dir: true,
@@ -742,14 +754,16 @@ async function saveShare(e) {
       name: document.getElementById('shareName').value.trim(),
       path: document.getElementById('sharePath').value.trim(),
       comment: document.getElementById('shareComment').value.trim(),
-      browseable: true,
+      browseable: existing.browseable !== undefined ? !!existing.browseable : true,
       read_only: document.getElementById('shareReadOnly').checked,
       guest_ok: document.getElementById('shareGuestOK').checked,
       valid_users: document.getElementById('shareValidUsers').value.trim(),
       write_list: document.getElementById('shareWriteList').value.trim(),
       create_mask: document.getElementById('shareCreateMask').value.trim(),
       directory_mask: document.getElementById('shareDirectoryMask').value.trim(),
-      force_group: 'smbusers'
+      force_user: existing.force_user || '',
+      force_group: existing.force_group || 'smbusers',
+      max_connections: existing.max_connections || ''
     }
   };
   try {
@@ -1127,16 +1141,19 @@ async function saveUiPort(e) {
 
 async function saveGlobalSettings(e) {
   e.preventDefault();
+  // Settings without a form field keep their current smb.conf values instead of being
+  // reset to defaults (e.g. resetting "security = ads" to "user" would break AD members).
+  const g = state.settings.global || {};
   const payload = {
     workgroup: document.getElementById('gsWorkgroup').value.trim(),
     server_string: document.getElementById('gsServerString').value.trim(),
-    security: 'user',
-    map_to_guest: 'Bad User',
-    guest_account: 'nobody',
-    log_level: '1',
+    security: g.security || 'user',
+    map_to_guest: g.map_to_guest || 'Bad User',
+    guest_account: g.guest_account || 'nobody',
+    log_level: g.log_level || '1',
     hosts_allow: document.getElementById('gsHostsAllow').value.trim(),
     hosts_deny: document.getElementById('gsHostsDeny').value.trim(),
-    usershare_allow_guests: 'yes'
+    usershare_allow_guests: g.usershare_allow_guests || 'yes'
   };
   try {
     await api('/api/settings/global', {
