@@ -11,12 +11,33 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"smb-gui/internal/fsutil"
 )
 
 var (
 	smbMu          sync.Mutex
 	validShareName = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	validOctalMask = regexp.MustCompile(`^0?[0-7]{3,4}$`)
+	validDigits    = regexp.MustCompile(`^[0-9]+$`)
 )
+
+// validateConfValue rejects values that would let a single field break out of its
+// "key = value" line in smb.conf. Without this, a value such as
+// "x\n[evil]\n   root preexec = /bin/sh -c ..." injects arbitrary sections or
+// directives, which smbd executes as root.
+func validateConfValue(field, v string) error {
+	for _, r := range v {
+		if (r < 0x20 && r != '\t') || r == 0x7f {
+			return fmt.Errorf("%s cannot contain line breaks or control characters", field)
+		}
+	}
+	if strings.HasSuffix(strings.TrimSpace(v), "\\") {
+		// A trailing backslash is a line continuation in smb.conf.
+		return fmt.Errorf("%s cannot end with a backslash", field)
+	}
+	return nil
+}
 
 type Share struct {
 	Name           string            `json:"name"`
@@ -94,8 +115,15 @@ func ValidateSharePath(p string) error {
 	if !strings.HasPrefix(p, "/") {
 		return errors.New("share path must be an absolute Linux path starting with /")
 	}
+	if err := validateConfValue("share path", p); err != nil {
+		return err
+	}
 	clean := filepath.Clean(p)
-	forbidden := []string{"/etc", "/proc", "/sys", "/dev", "/boot", "/bin", "/sbin", "/usr/bin", "/usr/sbin"}
+	if clean == "/" {
+		return errors.New("cannot share the root filesystem /")
+	}
+	forbidden := []string{"/etc", "/proc", "/sys", "/dev", "/boot", "/bin", "/sbin", "/usr/bin", "/usr/sbin",
+		"/root", "/run", "/lib", "/lib32", "/lib64", "/libx32", "/usr/lib", "/var/lib/samba"}
 	for _, f := range forbidden {
 		if clean == f || strings.HasPrefix(clean, f+"/") {
 			return fmt.Errorf("cannot share sensitive system directory %s", f)
@@ -188,7 +216,7 @@ func writeSmbConf(confPath string, sections []smbSection) error {
 		}
 	}
 
-	return os.WriteFile(confPath, buf.Bytes(), 0644)
+	return fsutil.WriteFileAtomic(confPath, buf.Bytes(), 0644)
 }
 
 func normalizeKey(k string) string {
@@ -312,7 +340,18 @@ func ListShares(confPath string) ([]Share, error) {
 // Samba users have write permissions regardless of when their account was created.
 func EnsureSharePermissions(dirPath string) {
 	clean := filepath.Clean(strings.TrimSpace(dirPath))
-	if clean == "" || clean == "/" || clean == "." {
+	if clean == "" || clean == "/" || clean == "." || !filepath.IsAbs(clean) {
+		return
+	}
+	// Never recursively re-own/re-permission broad top-level system or multi-user
+	// directories: e.g. sharing /home would otherwise make every user's home
+	// (including ~/.ssh) group-writable by smbusers, which also breaks sshd.
+	broad := map[string]bool{
+		"/home": true, "/srv": true, "/mnt": true, "/media": true, "/opt": true,
+		"/var": true, "/tmp": true, "/usr": true, "/usr/local": true, "/var/tmp": true,
+		"/var/www": true,
+	}
+	if broad[clean] {
 		return
 	}
 	info, err := os.Stat(clean)
@@ -343,21 +382,34 @@ func SaveShare(confPath string, originalName string, share Share, createDir bool
 	if err := ValidateSharePath(share.Path); err != nil {
 		return err
 	}
+	share.Name = strings.TrimSpace(share.Name)
+	originalName = strings.TrimSpace(originalName)
+	share.Path = filepath.Clean(strings.TrimSpace(share.Path))
+	for field, v := range map[string]string{
+		"comment": share.Comment, "valid users": share.ValidUsers, "write list": share.WriteList,
+		"force user": share.ForceUser, "force group": share.ForceGroup,
+		"create mask": share.CreateMask, "directory mask": share.DirectoryMask,
+		"max connections": share.MaxConnections,
+	} {
+		if err := validateConfValue(field, v); err != nil {
+			return err
+		}
+	}
+	share.CreateMask = strings.TrimSpace(share.CreateMask)
+	share.DirectoryMask = strings.TrimSpace(share.DirectoryMask)
+	share.MaxConnections = strings.TrimSpace(share.MaxConnections)
+	if share.CreateMask != "" && !validOctalMask.MatchString(share.CreateMask) {
+		return errors.New("create mask must be an octal permission like 0775")
+	}
+	if share.DirectoryMask != "" && !validOctalMask.MatchString(share.DirectoryMask) {
+		return errors.New("directory mask must be an octal permission like 0775")
+	}
+	if share.MaxConnections != "" && !validDigits.MatchString(share.MaxConnections) {
+		return errors.New("max connections must be a whole number")
+	}
 
 	smbMu.Lock()
 	defer smbMu.Unlock()
-
-	if createDir {
-		if err := os.MkdirAll(share.Path, 0775); err != nil {
-			return fmt.Errorf("failed to create directory %s: %w", share.Path, err)
-		}
-	} else {
-		info, err := os.Stat(share.Path)
-		if err != nil || !info.IsDir() {
-			return fmt.Errorf("directory %s does not exist (enable 'Create directory if missing' to create it)", share.Path)
-		}
-	}
-	EnsureSharePermissions(share.Path)
 
 	sections, err := parseSmbConf(confPath)
 	if err != nil {
@@ -377,6 +429,18 @@ func SaveShare(confPath string, originalName string, share Share, createDir bool
 			}
 		}
 	}
+
+	if createDir {
+		if err := os.MkdirAll(share.Path, 0775); err != nil {
+			return fmt.Errorf("failed to create directory %s: %w", share.Path, err)
+		}
+	} else {
+		info, err := os.Stat(share.Path)
+		if err != nil || !info.IsDir() {
+			return fmt.Errorf("directory %s does not exist (enable 'Create directory if missing' to create it)", share.Path)
+		}
+	}
+	EnsureSharePermissions(share.Path)
 
 	if share.CreateMask == "" {
 		share.CreateMask = "0775"
@@ -545,6 +609,17 @@ func GetGlobalSettings(confPath string) (GlobalSettings, error) {
 }
 
 func SaveGlobalSettings(confPath string, gs GlobalSettings) error {
+	for field, v := range map[string]string{
+		"workgroup": gs.Workgroup, "server string": gs.ServerString, "security": gs.Security,
+		"map to guest": gs.MapToGuest, "guest account": gs.GuestAccount, "log level": gs.LogLevel,
+		"hosts allow": gs.HostsAllow, "hosts deny": gs.HostsDeny,
+		"usershare allow guests": gs.UsershareAllowGuests,
+	} {
+		if err := validateConfValue(field, v); err != nil {
+			return err
+		}
+	}
+
 	smbMu.Lock()
 	defer smbMu.Unlock()
 

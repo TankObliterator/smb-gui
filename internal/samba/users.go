@@ -165,6 +165,7 @@ func ListSystemUsers() []string {
 }
 
 func AddOrUpdateShareUser(confPath, username, password string) error {
+	username = strings.TrimSpace(username)
 	if err := ValidateUsername(username); err != nil {
 		return err
 	}
@@ -219,6 +220,7 @@ func AddOrUpdateShareUser(confPath, username, password string) error {
 }
 
 func SetShareUserEnabled(username string, enabled bool) error {
+	username = strings.TrimSpace(username)
 	if err := ValidateUsername(username); err != nil {
 		return err
 	}
@@ -234,6 +236,7 @@ func SetShareUserEnabled(username string, enabled bool) error {
 }
 
 func DeleteShareUser(username string, removeLinuxUser bool) error {
+	username = strings.TrimSpace(username)
 	if err := ValidateUsername(username); err != nil {
 		return err
 	}
