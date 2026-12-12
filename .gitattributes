@@ -1,0 +1,4 @@
+# Shell scripts must keep LF endings or bash fails with $'\r' errors when
+# they are run from a Windows checkout.
+*.sh text eol=lf
+*.go text eol=lf

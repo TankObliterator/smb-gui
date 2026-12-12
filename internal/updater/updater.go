@@ -2,6 +2,7 @@ package updater
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
@@ -367,22 +368,32 @@ func ApplyUpdate(binPath string) (string, error) {
 	}
 	defer os.RemoveAll(tmpDir)
 
+	// Bound the whole update so a stalled network or build cannot hang the request forever.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+
 	repoURL := fmt.Sprintf("https://github.com/%s.git", RepoSlug)
-	if out, err := exec.Command("git", "clone", "--depth", "50", repoURL, tmpDir).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "git", "clone", "--depth", "50", repoURL, tmpDir).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("failed to clone %s: %s", repoURL, strings.TrimSpace(string(out)))
 	}
 
 	newVer := computeGitRepoDateVersion(tmpDir, GetCurrentVersion(nil))
 
 	tmpBin := binPath + ".new"
-	cmd := exec.Command("go", "build", "-ldflags=-s -w", "-o", tmpBin, ".")
+	cmd := exec.CommandContext(ctx, "go", "build", "-ldflags=-s -w", "-o", tmpBin, ".")
 	cmd.Dir = tmpDir
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(tmpBin)
 		return "", fmt.Errorf("build failed: %s", strings.TrimSpace(string(out)))
 	}
 
+	if err := os.Chmod(tmpBin, 0755); err != nil {
+		_ = os.Remove(tmpBin)
+		return "", err
+	}
 	if err := os.Rename(tmpBin, binPath); err != nil {
+		_ = os.Remove(tmpBin)
 		return "", err
 	}
 
