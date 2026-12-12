@@ -9,9 +9,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"smb-gui/internal/analytics"
@@ -27,13 +30,21 @@ var embeddedWeb embed.FS
 //go:embed main.go go.mod install.sh uninstall.sh internal web
 var embeddedCodeFS embed.FS
 
-const sessionCookieName = "smb_gui_session"
+const (
+	sessionCookieName = "smb_gui_session"
+	maxRequestBody    = 1 << 20 // 1 MiB is far more than any API payload needs
+
+	loginMaxFailures = 10
+	loginWindow      = 15 * time.Minute
+)
 
 type Server struct {
 	cfgMgr      *config.Manager
 	smbConfPath string
 	fstabPath   string
 	credDir     string
+	host        string
+	limiter     *loginLimiter
 }
 
 func main() {
@@ -46,8 +57,16 @@ func main() {
 	flag.Parse()
 
 	cfgMgr, err := config.NewManager(*cfgPath)
+	if cfgMgr == nil {
+		// Refuse to start rather than silently running with an empty (password-less)
+		// config, which would expose root-level controls without authentication.
+		log.Fatalf("Failed to load config (%s): %v. Fix or remove the file and restart smb-gui.", *cfgPath, err)
+	}
 	if err != nil {
 		log.Printf("Warning loading config (%s): %v", *cfgPath, err)
+	}
+	if !cfgMgr.IsAuthEnabled() {
+		log.Printf("WARNING: Web UI password is not set. Anyone who can reach this port has root-level control over Samba, users and mounts. Set a password in Settings.")
 	}
 
 	_ = samba.EnsureDefaultSmbConf(*smbConfPath)
@@ -60,6 +79,8 @@ func main() {
 		smbConfPath: *smbConfPath,
 		fstabPath:   *fstabPath,
 		credDir:     *credDir,
+		host:        *hostFlag,
+		limiter:     newLoginLimiter(),
 	}
 
 	mux := http.NewServeMux()
@@ -114,7 +135,7 @@ func main() {
 	})
 
 	listenPort := cfgMgr.GetPort()
-	if *portFlag > 0 && listenPort == 5000 {
+	if *portFlag > 0 {
 		listenPort = *portFlag
 	}
 	addr := fmt.Sprintf("%s:%d", *hostFlag, listenPort)
@@ -122,8 +143,10 @@ func main() {
 
 	httpServer := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           securityMiddleware(mux),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	if err := httpServer.ListenAndServe(); err != nil {
 		log.Fatalf("Server exited: %v", err)
@@ -163,6 +186,14 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
 		return
 	}
+	clientIP := remoteIP(r)
+	if wait := s.limiter.blockedFor(clientIP); wait > 0 {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(wait.Seconds())+1))
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{
+			"error": fmt.Sprintf("Too many failed login attempts. Try again in %d minute(s).", int(wait.Minutes())+1),
+		})
+		return
+	}
 	var body struct {
 		Password string `json:"password"`
 	}
@@ -171,29 +202,22 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.cfgMgr.VerifyPassword(body.Password) {
+		s.limiter.recordFailure(clientIP)
+		log.Printf("[Auth] Failed Web UI login from %s", clientIP)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Invalid password"})
 		return
 	}
-	token := s.cfgMgr.CreateSessionToken()
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    token,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   86400 * 30,
-	})
+	s.limiter.reset(clientIP)
+	setSessionCookie(w, r, s.cfgMgr.CreateSessionToken())
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		MaxAge:   -1,
-	})
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	clearSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 }
 
@@ -512,23 +536,9 @@ func (s *Server) handleSettingsPassword(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if body.Password != "" {
-		token := s.cfgMgr.CreateSessionToken()
-		http.SetCookie(w, &http.Cookie{
-			Name:     sessionCookieName,
-			Value:    token,
-			Path:     "/",
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-			MaxAge:   86400 * 30,
-		})
+		setSessionCookie(w, r, s.cfgMgr.CreateSessionToken())
 	} else {
-		http.SetCookie(w, &http.Cookie{
-			Name:     sessionCookieName,
-			Value:    "",
-			Path:     "/",
-			HttpOnly: true,
-			MaxAge:   -1,
-		})
+		clearSessionCookie(w, r)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":       "ok",
@@ -560,7 +570,7 @@ func (s *Server) handleSettingsPort(w http.ResponseWriter, r *http.Request) {
 	currentPort := s.cfgMgr.GetPort()
 	if body.Port != currentPort {
 		// Verify new port is available before saving
-		ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", body.Port))
+		ln, err := net.Listen("tcp", net.JoinHostPort(s.host, fmt.Sprintf("%d", body.Port)))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("Port %d is already in use or cannot be bound: %v", body.Port, err)})
 			return
@@ -573,16 +583,23 @@ func (s *Server) handleSettingsPort(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Ensure systemd unit file does not hardcode an old -port flag
+	// Ensure the systemd unit does not hardcode a -port flag (which would override
+	// config.json). Only the port flag is removed; any other flags (e.g. -host) are kept.
 	const unitPath = "/etc/systemd/system/smb-gui.service"
 	if unitBytes, err := os.ReadFile(unitPath); err == nil {
-		updatedUnit := strings.ReplaceAll(string(unitBytes), fmt.Sprintf("-port %d", currentPort), "")
-		if lines := strings.Split(updatedUnit, "\n"); len(lines) > 0 {
-			for i, l := range lines {
-				if strings.HasPrefix(strings.TrimSpace(l), "ExecStart=") {
-					lines[i] = "ExecStart=/usr/local/bin/smb-gui"
-				}
+		lines := strings.Split(string(unitBytes), "\n")
+		changed := false
+		for i, l := range lines {
+			trimmed := strings.TrimSpace(l)
+			if !strings.HasPrefix(trimmed, "ExecStart=") {
+				continue
 			}
+			if updated := portFlagPattern.ReplaceAllString(trimmed, ""); updated != trimmed {
+				lines[i] = updated
+				changed = true
+			}
+		}
+		if changed {
 			_ = os.WriteFile(unitPath, []byte(strings.Join(lines, "\n")), 0644)
 			_ = exec.Command("systemctl", "daemon-reload").Run()
 		}
@@ -662,6 +679,165 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		"version": newVer,
 		"message": fmt.Sprintf("Updated to %s. Restarting smb-gui service...", newVer),
 	})
+}
+
+var portFlagPattern = regexp.MustCompile(`\s+--?port(=|\s+)\d+`)
+
+// securityMiddleware applies protections to every request:
+//   - Hardening headers (no MIME sniffing, no framing/clickjacking, no referrer leaks).
+//   - A request body size cap.
+//   - CSRF protection for state-changing requests. Web UI auth is optional and off by
+//     default, so without this any web page the admin visits could POST to
+//     http://<server>:5000/api/... (e.g. a text/plain form) and create users, change
+//     shares or set a password. Requiring a JSON content type forces a CORS preflight
+//     for cross-origin requests (which this server never approves), and the Origin
+//     check rejects cross-site requests outright.
+func securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		h.Set("Referrer-Policy", "same-origin")
+
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+		}
+
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+		default:
+			if !sameOriginRequest(r) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "Cross-origin request rejected"})
+				return
+			}
+			ct := strings.ToLower(strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]))
+			if ct != "application/json" {
+				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type must be application/json"})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// sameOriginRequest reports whether a state-changing request came from this server's
+// own pages. Modern browsers send Sec-Fetch-Site on every request, which is checked
+// first; it also works behind a reverse proxy that rewrites the Host header. Older
+// browsers fall back to comparing Origin with Host (or X-Forwarded-Host, which a
+// cross-site page cannot set without a CORS preflight). Non-browser clients such as
+// curl send neither header and are allowed.
+func sameOriginRequest(r *http.Request) bool {
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" {
+		return site == "same-origin" || site == "none"
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	if fwd := strings.TrimSpace(strings.SplitN(r.Header.Get("X-Forwarded-Host"), ",", 2)[0]); fwd != "" {
+		return strings.EqualFold(u.Host, fwd)
+	}
+	return false
+}
+
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(config.SessionLifetime.Seconds()),
+	})
+}
+
+func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+}
+
+// loginLimiter throttles password guessing: after loginMaxFailures failed attempts
+// from one IP within loginWindow, further attempts are refused until the window ends.
+type loginLimiter struct {
+	mu       sync.Mutex
+	failures map[string]*loginFailures
+}
+
+type loginFailures struct {
+	count int
+	first time.Time
+}
+
+func newLoginLimiter() *loginLimiter {
+	return &loginLimiter{failures: make(map[string]*loginFailures)}
+}
+
+func (l *loginLimiter) blockedFor(ip string) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f, ok := l.failures[ip]
+	if !ok {
+		return 0
+	}
+	elapsed := time.Since(f.first)
+	if elapsed > loginWindow {
+		delete(l.failures, ip)
+		return 0
+	}
+	if f.count >= loginMaxFailures {
+		return loginWindow - elapsed
+	}
+	return 0
+}
+
+func (l *loginLimiter) recordFailure(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	// Opportunistically drop stale entries so the map cannot grow without bound.
+	if len(l.failures) > 1000 {
+		for k, v := range l.failures {
+			if now.Sub(v.first) > loginWindow {
+				delete(l.failures, k)
+			}
+		}
+	}
+	f, ok := l.failures[ip]
+	if !ok || now.Sub(f.first) > loginWindow {
+		l.failures[ip] = &loginFailures{count: 1, first: now}
+		return
+	}
+	f.count++
+}
+
+func (l *loginLimiter) reset(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.failures, ip)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
