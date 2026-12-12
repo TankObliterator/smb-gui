@@ -54,6 +54,26 @@ func TestSmbclientProtocol(t *testing.T) {
 	}
 }
 
+func TestValidateRemoteUNCNormalizes(t *testing.T) {
+	cases := map[string]string{
+		`\\nas\media`:        "//nas/media",
+		"smb://nas/media":    "//nas/media",
+		"SMB://10.0.0.5/b/c": "//10.0.0.5/b/c",
+		"//nas/media":        "//nas/media",
+	}
+	for in, want := range cases {
+		got, err := ValidateRemoteUNC(in)
+		if err != nil || got != want {
+			t.Errorf("ValidateRemoteUNC(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"nas/media", "//nas", "//nas/my share"} {
+		if _, err := ValidateRemoteUNC(bad); err == nil {
+			t.Errorf("ValidateRemoteUNC(%q) should fail", bad)
+		}
+	}
+}
+
 func TestTestMountConnectionRejectsTraversal(t *testing.T) {
 	if _, err := TestMountConnection("//host/share", t.TempDir(), "../../etc/shadow", ""); err == nil {
 		t.Fatal("expected traversal in mount user to be rejected")

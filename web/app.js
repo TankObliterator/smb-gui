@@ -31,12 +31,114 @@ function showToast(msg, type = 'info') {
   const el = document.createElement('div');
   el.className = `toast ${type}`;
   el.textContent = msg;
+  el.title = 'Click to dismiss';
+  el.addEventListener('click', () => el.remove());
   container.appendChild(el);
   const duration = (type === 'error' || type === 'warning') ? 8000 : 3800;
   setTimeout(() => {
     el.style.opacity = '0';
     setTimeout(() => el.remove(), 250);
   }, duration);
+}
+
+// Disables a button and shows a progress label while an async action runs, so slow
+// operations (mounting can take ~12s) give feedback and cannot be double-submitted.
+async function withBusy(btn, busyText, fn) {
+  if (!btn) return fn();
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = busyText;
+  try {
+    return await fn();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = original;
+  }
+}
+
+function submitButton(e) {
+  return e.submitter || (e.target && e.target.querySelector('[type="submit"]'));
+}
+
+// Copies text to the clipboard. navigator.clipboard only exists on HTTPS/localhost,
+// and this UI is usually opened over plain http://<server-ip>, so fall back to execCommand.
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      if (!ok) throw new Error('copy failed');
+    }
+    showToast(`Copied ${text}`, 'success');
+  } catch (_) {
+    showToast(`Could not copy automatically. Path: ${text}`, 'warning');
+  }
+}
+
+function showLogin() {
+  const overlay = document.getElementById('loginOverlay');
+  const wasActive = overlay.classList.contains('active');
+  overlay.classList.add('active');
+  if (!wasActive) setTimeout(() => document.getElementById('loginPassword').focus(), 30);
+}
+
+// Splits a Samba user list ("alice bob, @smbusers +\"Domain Users\"") into tokens,
+// keeping quoted names (which may contain spaces) intact.
+function parseUserList(str) {
+  return (String(str || '').match(/[@+&]*"[^"]*"|[^\s,]+/g) || []);
+}
+
+function renderUserPicker(containerId, selectedStr) {
+  const container = document.getElementById(containerId);
+  const selected = parseUserList(selectedStr);
+  const options = [{ value: '@smbusers', label: 'All share users (@smbusers)' }];
+  state.shareUsers.forEach(u => options.push({ value: u.username, label: u.username }));
+  // Keep entries that exist only in smb.conf (groups, domain users) so saving never drops them.
+  selected.forEach(tok => {
+    if (!options.some(o => o.value === tok)) options.push({ value: tok, label: tok });
+  });
+  container.innerHTML = options.map(o => {
+    const checked = selected.includes(o.value);
+    return `<label class="pick-chip${checked ? ' checked' : ''}"><input type="checkbox" value="${esc(o.value)}"${checked ? ' checked' : ''}><span>${esc(o.label)}</span></label>`;
+  }).join('') + `<div class="user-picker-empty"></div>`;
+  updateUserPickerHint(container);
+}
+
+function updateUserPickerHint(container) {
+  const any = container.querySelector('input:checked');
+  const hint = container.querySelector('.user-picker-empty');
+  if (hint) hint.textContent = any ? '' : (container.dataset.empty || '');
+  container.querySelectorAll('.pick-chip').forEach(chip => {
+    chip.classList.toggle('checked', chip.querySelector('input').checked);
+  });
+}
+
+function getUserPickerValue(containerId) {
+  return [...document.querySelectorAll(`#${containerId} input:checked`)].map(i => i.value).join(' ');
+}
+
+// Converts pasted Windows (\\server\share) or smb:// paths to the //server/share form.
+function normalizeUncPath(value) {
+  let v = String(value || '').trim().replace(/\\/g, '/');
+  v = v.replace(/^smb:\/\//i, '//');
+  if (v && !v.startsWith('//') && /^[^/]+\/[^/]/.test(v)) v = '//' + v;
+  return v;
+}
+
+function suggestedMountPoint(remote) {
+  const parts = normalizeUncPath(remote).replace(/^\/\//, '').split('/').filter(Boolean);
+  if (parts.length < 2) return '';
+  const name = parts[parts.length - 1].toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  return name ? `/mnt/${name}` : '';
 }
 
 async function api(path, options = {}) {
@@ -46,7 +148,7 @@ async function api(path, options = {}) {
   };
   const res = await fetch(path, opts);
   if (res.status === 401) {
-    document.getElementById('loginOverlay').classList.add('active');
+    showLogin();
     throw new Error('Authentication required');
   }
   let data = {};
@@ -106,18 +208,122 @@ function switchView(viewName, historyMode = 'push') {
 }
 
 function openModal(id) {
-  document.getElementById(id).classList.add('open');
+  const modal = document.getElementById(id);
+  modal.classList.add('open');
+  document.body.classList.add('modal-open');
+  // Focus the first editable field so the form can be filled in straight away.
+  setTimeout(() => {
+    const field = modal.querySelector('input:not([type="hidden"]):not([readonly]):not([type="checkbox"]), select, textarea');
+    if (field) field.focus();
+  }, 30);
 }
 
 function closeModal(id) {
   document.getElementById(id).classList.remove('open');
+  if (!document.querySelector('.modal-backdrop.open')) {
+    document.body.classList.remove('modal-open');
+  }
+}
+
+function topOpenModal() {
+  const open = document.querySelectorAll('.modal-backdrop.open');
+  return open.length ? open[open.length - 1] : null;
 }
 
 // Navigation setup
 document.addEventListener('DOMContentLoaded', () => {
   document.querySelectorAll('.nav-item').forEach(item => {
     item.addEventListener('click', () => switchView(item.dataset.view, 'push'));
+    // Make sidebar navigation reachable from the keyboard.
+    item.tabIndex = 0;
+    item.setAttribute('role', 'link');
+    item.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        switchView(item.dataset.view, 'push');
+      }
+    });
   });
+
+  // Esc closes the top-most modal; clicking the dimmed backdrop closes it too
+  // (only when the press started on the backdrop, so text selection drags are safe).
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const modal = topOpenModal();
+      if (modal) closeModal(modal.id);
+    }
+  });
+  document.querySelectorAll('.modal-backdrop').forEach(backdrop => {
+    let pressedOnBackdrop = false;
+    backdrop.addEventListener('mousedown', (e) => { pressedOnBackdrop = e.target === backdrop; });
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop && pressedOnBackdrop) closeModal(backdrop.id);
+    });
+  });
+
+  // Show/Hide toggle on every password field.
+  document.querySelectorAll('input[type="password"]').forEach(input => {
+    const wrap = document.createElement('div');
+    wrap.className = 'pw-wrap';
+    input.parentNode.insertBefore(wrap, input);
+    wrap.appendChild(input);
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'pw-toggle';
+    toggle.textContent = 'Show';
+    toggle.setAttribute('aria-label', 'Show password');
+    toggle.addEventListener('click', () => {
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      toggle.textContent = show ? 'Hide' : 'Show';
+      toggle.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    });
+    wrap.appendChild(toggle);
+  });
+
+  // User pickers: keep chip highlight and empty-state hint in sync.
+  document.querySelectorAll('.user-picker').forEach(picker => {
+    picker.addEventListener('change', () => updateUserPickerHint(picker));
+  });
+
+  // New share: derive the folder from the share name until the path is edited by hand.
+  document.getElementById('shareName').addEventListener('input', (e) => {
+    const pathInput = document.getElementById('sharePath');
+    if (document.getElementById('shareOriginalName').value || pathInput.dataset.touched) return;
+    pathInput.value = '/srv/samba/' + e.target.value.trim();
+  });
+  document.getElementById('sharePath').addEventListener('input', (e) => {
+    e.target.dataset.touched = '1';
+  });
+
+  // New mount: accept pasted \\server\share or smb:// paths and suggest a mount point.
+  const remoteInput = document.getElementById('mountRemotePath');
+  remoteInput.addEventListener('input', () => {
+    const mpInput = document.getElementById('mountLocalPoint');
+    if (document.getElementById('mountOriginalPoint').value || mpInput.dataset.touched) return;
+    const suggestion = suggestedMountPoint(remoteInput.value);
+    if (suggestion) mpInput.value = suggestion;
+  });
+  remoteInput.addEventListener('blur', () => {
+    remoteInput.value = normalizeUncPath(remoteInput.value);
+  });
+  document.getElementById('mountLocalPoint').addEventListener('input', (e) => {
+    e.target.dataset.touched = '1';
+  });
+
+  // Don't let background auto-refresh overwrite settings the user is editing.
+  ['globalSettingsForm', 'portForm'].forEach(id => {
+    const form = document.getElementById(id);
+    if (form) form.addEventListener('input', () => { form.dataset.dirty = '1'; });
+  });
+
+  // Keep status fresh: refresh every 30s while the tab is visible and nothing is being edited.
+  setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
+    if (topOpenModal() || serviceActionInFlight) return;
+    if (document.getElementById('loginOverlay').classList.contains('active')) return;
+    refreshAll({ silent: true });
+  }, 30000);
 
   window.addEventListener('popstate', () => {
     switchView(getViewFromLocation(), 'none');
@@ -139,6 +345,9 @@ document.addEventListener('DOMContentLoaded', () => {
       refreshAll();
     } catch (err) {
       showToast(err.message, 'error');
+      const pw = document.getElementById('loginPassword');
+      pw.select();
+      pw.focus();
     }
   });
 
@@ -191,7 +400,7 @@ function initHelpTooltips() {
 let refreshInFlight = false;
 let serviceActionInFlight = false;
 
-async function refreshAll() {
+async function refreshAll(opts = {}) {
   if (refreshInFlight) return;
   refreshInFlight = true;
   const refreshBtn = document.getElementById('dashRefreshBtn');
@@ -203,7 +412,7 @@ async function refreshAll() {
     const authRes = await fetch('/api/auth/status');
     const authData = await authRes.json();
     if (authData.auth_enabled && !authData.authenticated) {
-      document.getElementById('loginOverlay').classList.add('active');
+      showLogin();
       return;
     }
     document.getElementById('loginOverlay').classList.remove('active');
@@ -226,7 +435,7 @@ async function refreshAll() {
     renderAnalytics();
     renderSettings();
   } catch (err) {
-    if (err.message !== 'Authentication required') {
+    if (err.message !== 'Authentication required' && !opts.silent) {
       showToast(err.message, 'error');
     }
   } finally {
@@ -333,6 +542,10 @@ function renderSidebarAndDashboard() {
   }
 }
 
+function serverHost() {
+  return window.location.hostname || 'server';
+}
+
 function renderShares() {
   const tbody = document.getElementById('sharesTableBody');
   if (state.shares.length === 0) {
@@ -344,7 +557,12 @@ function renderShares() {
     <tr>
       <td>
         <strong>${esc(sh.name)}</strong>
+        ${sh.browseable === false ? '<span class="badge badge-muted" style="margin-left:6px;">Hidden</span>' : ''}
         ${sh.comment ? `<div style="font-size:0.76rem; color:var(--text-muted);">${esc(sh.comment)}</div>` : ''}
+        ${sh.is_system ? '' : `<div class="connect-paths">
+          <button type="button" class="copy-chip" title="Copy path for Windows Explorer" onclick="copyText(${jsArg(`\\\\${serverHost()}\\${sh.name}`)})">\\\\${esc(serverHost())}\\${esc(sh.name)}</button>
+          <button type="button" class="copy-chip" title="Copy path for macOS Finder / Linux" onclick="copyText(${jsArg(`smb://${serverHost()}/${sh.name}`)})">smb://${esc(serverHost())}/${esc(sh.name)}</button>
+        </div>`}
       </td>
       <td>
         <code>${esc(sh.path)}</code>
@@ -409,8 +627,8 @@ function renderMounts() {
       <td>
         <div class="action-group">
           ${m.mounted
-            ? `<button class="btn btn-outline btn-sm" onclick="toggleMount(${jsArg(m.mount_point)}, 'unmount')">Unmount</button>`
-            : `<button class="btn btn-success btn-sm" onclick="toggleMount(${jsArg(m.mount_point)}, 'mount')">Mount</button>`}
+            ? `<button class="btn btn-outline btn-sm" onclick="toggleMount(${jsArg(m.mount_point)}, 'unmount', this)">Unmount</button>`
+            : `<button class="btn btn-success btn-sm" onclick="toggleMount(${jsArg(m.mount_point)}, 'mount', this)">Mount</button>`}
           <button class="btn btn-outline btn-sm" onclick="editMount(${jsArg(m.mount_point)})">Edit</button>
           <button class="btn btn-danger btn-sm" onclick="deleteMount(${jsArg(m.mount_point)})">Delete</button>
         </div>
@@ -641,7 +859,8 @@ function renderSettings() {
     portBadge.textContent = `Port ${currentPort}`;
   }
   const portInput = document.getElementById('uiPortInput');
-  if (portInput && document.activeElement !== portInput) {
+  const portForm = document.getElementById('portForm');
+  if (portInput && document.activeElement !== portInput && !(portForm && portForm.dataset.dirty)) {
     portInput.value = currentPort;
   }
 
@@ -652,6 +871,7 @@ function renderSettings() {
   }
 
   const g = state.settings.global || {};
+  if (document.getElementById('globalSettingsForm').dataset.dirty) return;
   document.getElementById('gsWorkgroup').value = g.workgroup || 'WORKGROUP';
   document.getElementById('gsServerString').value = g.server_string || 'Samba Server (%h)';
   document.getElementById('gsHostsAllow').value = g.hosts_allow || '';
@@ -684,42 +904,18 @@ async function controlService(action) {
 }
 
 // Share Modal & CRUD
-function populateShareUserDropdowns(validSelected = '', writeSelected = '') {
-  const validSel = document.getElementById('shareValidUsers');
-  const writeSel = document.getElementById('shareWriteList');
-
-  const userNames = state.shareUsers.map(u => u.username);
-
-  let validOpts = `<option value="">-- All Authenticated Users --</option>`;
-  validOpts += `<option value="@smbusers" ${validSelected === '@smbusers' ? 'selected' : ''}>All Share Users (@smbusers)</option>`;
-  userNames.forEach(uname => {
-    validOpts += `<option value="${esc(uname)}" ${validSelected === uname ? 'selected' : ''}>${esc(uname)}</option>`;
-  });
-  if (validSelected && validSelected !== '@smbusers' && !userNames.includes(validSelected)) {
-    validOpts += `<option value="${esc(validSelected)}" selected>${esc(validSelected)}</option>`;
-  }
-  validSel.innerHTML = validOpts;
-
-  let writeOpts = `<option value="">-- None (Use Share Mode) --</option>`;
-  writeOpts += `<option value="@smbusers" ${writeSelected === '@smbusers' ? 'selected' : ''}>All Share Users (@smbusers)</option>`;
-  userNames.forEach(uname => {
-    writeOpts += `<option value="${esc(uname)}" ${writeSelected === uname ? 'selected' : ''}>${esc(uname)}</option>`;
-  });
-  if (writeSelected && writeSelected !== '@smbusers' && !userNames.includes(writeSelected)) {
-    writeOpts += `<option value="${esc(writeSelected)}" selected>${esc(writeSelected)}</option>`;
-  }
-  writeSel.innerHTML = writeOpts;
-}
-
 function openShareModal() {
   document.getElementById('shareModalTitle').textContent = 'Add Samba Share';
   document.getElementById('shareOriginalName').value = '';
   document.getElementById('shareName').value = '';
   document.getElementById('sharePath').value = '/srv/samba/';
   document.getElementById('shareComment').value = '';
+  delete document.getElementById('sharePath').dataset.touched;
   document.getElementById('shareReadOnly').checked = false;
   document.getElementById('shareGuestOK').checked = false;
-  populateShareUserDropdowns('', '');
+  document.getElementById('shareBrowseable').checked = true;
+  renderUserPicker('shareValidUsers', '');
+  renderUserPicker('shareWriteList', '');
   document.getElementById('shareCreateMask').value = '0775';
   document.getElementById('shareDirectoryMask').value = '0775';
   openModal('shareModal');
@@ -735,7 +931,9 @@ function editShare(name) {
   document.getElementById('shareComment').value = sh.comment || '';
   document.getElementById('shareReadOnly').checked = !!sh.read_only;
   document.getElementById('shareGuestOK').checked = !!sh.guest_ok;
-  populateShareUserDropdowns(sh.valid_users || '', sh.write_list || '');
+  document.getElementById('shareBrowseable').checked = sh.browseable !== false;
+  renderUserPicker('shareValidUsers', sh.valid_users || '');
+  renderUserPicker('shareWriteList', sh.write_list || '');
   document.getElementById('shareCreateMask').value = sh.create_mask || '0775';
   document.getElementById('shareDirectoryMask').value = sh.directory_mask || '0775';
   openModal('shareModal');
@@ -754,11 +952,11 @@ async function saveShare(e) {
       name: document.getElementById('shareName').value.trim(),
       path: document.getElementById('sharePath').value.trim(),
       comment: document.getElementById('shareComment').value.trim(),
-      browseable: existing.browseable !== undefined ? !!existing.browseable : true,
+      browseable: document.getElementById('shareBrowseable').checked,
       read_only: document.getElementById('shareReadOnly').checked,
       guest_ok: document.getElementById('shareGuestOK').checked,
-      valid_users: document.getElementById('shareValidUsers').value.trim(),
-      write_list: document.getElementById('shareWriteList').value.trim(),
+      valid_users: getUserPickerValue('shareValidUsers'),
+      write_list: getUserPickerValue('shareWriteList'),
       create_mask: document.getElementById('shareCreateMask').value.trim(),
       directory_mask: document.getElementById('shareDirectoryMask').value.trim(),
       force_user: existing.force_user || '',
@@ -767,7 +965,7 @@ async function saveShare(e) {
     }
   };
   try {
-    await api('/api/shares', { method: 'POST', body: JSON.stringify(payload) });
+    await withBusy(submitButton(e), 'Saving...', () => api('/api/shares', { method: 'POST', body: JSON.stringify(payload) }));
     closeModal('shareModal');
     showToast('Samba share saved to /etc/samba/smb.conf', 'success');
     refreshAll();
@@ -801,6 +999,7 @@ function openMountModal() {
   document.getElementById('mountOriginalPoint').value = '';
   document.getElementById('mountRemotePath').value = '';
   document.getElementById('mountLocalPoint').value = '/mnt/';
+  delete document.getElementById('mountLocalPoint').dataset.touched;
   populateMountUserSelect('');
   document.getElementById('mountSmbVersion').value = '';
   document.getElementById('mountUID').value = '';
@@ -833,7 +1032,7 @@ async function saveMount(e) {
     original_mount_point: document.getElementById('mountOriginalPoint').value.trim(),
     mount_now: true,
     mount: {
-      remote_path: document.getElementById('mountRemotePath').value.trim(),
+      remote_path: normalizeUncPath(document.getElementById('mountRemotePath').value),
       mount_point: document.getElementById('mountLocalPoint').value.trim(),
       mount_user: mountUser,
       guest: mountUser === '',
@@ -845,7 +1044,8 @@ async function saveMount(e) {
     }
   };
   try {
-    const res = await api('/api/mounts', { method: 'POST', body: JSON.stringify(payload) });
+    const res = await withBusy(submitButton(e), payload.mount_now ? 'Saving & mounting...' : 'Saving...',
+      () => api('/api/mounts', { method: 'POST', body: JSON.stringify(payload) }));
     closeModal('mountModal');
     if (res.message && res.message.includes('immediate mount failed:')) {
       showToast(res.message, 'warning');
@@ -859,7 +1059,9 @@ async function saveMount(e) {
 }
 
 async function testCurrentMountConnection() {
-  const remotePath = document.getElementById('mountRemotePath').value.trim();
+  const remoteInput = document.getElementById('mountRemotePath');
+  remoteInput.value = normalizeUncPath(remoteInput.value);
+  const remotePath = remoteInput.value;
   const mountUser = document.getElementById('mountUserSelect').value;
   const smbVersion = document.getElementById('mountSmbVersion').value;
   const btn = document.getElementById('testMountBtn');
@@ -922,12 +1124,12 @@ async function remountAllMounts() {
   }
 }
 
-async function toggleMount(mountPoint, action) {
+async function toggleMount(mountPoint, action, btn) {
   try {
-    await api('/api/mounts/action', {
+    await withBusy(btn, action === 'mount' ? 'Mounting...' : 'Unmounting...', () => api('/api/mounts/action', {
       method: 'POST',
       body: JSON.stringify({ mount_point: mountPoint, action })
-    });
+    }));
     showToast(`${action === 'mount' ? 'Mounted' : 'Unmounted'} ${mountPoint}`, 'success');
     refreshAll();
   } catch (err) {
@@ -967,10 +1169,10 @@ async function saveShareUser(e) {
   const username = document.getElementById('suUsername').value.trim();
   const password = document.getElementById('suPassword').value;
   try {
-    await api('/api/share-users', {
+    await withBusy(submitButton(e), 'Saving...', () => api('/api/share-users', {
       method: 'POST',
       body: JSON.stringify({ username, password })
-    });
+    }));
     closeModal('shareUserModal');
     showToast(`Samba share user "${username}" saved`, 'success');
     refreshAll();
@@ -1043,12 +1245,19 @@ async function saveMountUser(e) {
     domain: document.getElementById('muDomain').value.trim()
   };
   try {
-    const res = await api('/api/mount-users', {
+    const res = await withBusy(submitButton(e), 'Saving...', () => api('/api/mount-users', {
       method: 'POST',
       body: JSON.stringify(payload)
-    });
+    }));
     closeModal('mountUserModal');
     showToast(`Saved to /etc/samba/credentials/${res.name || payload.username}.cred`, 'success');
+    // Opened from the mount form via "+ New credential": select the new credential there.
+    if (document.getElementById('mountModal').classList.contains('open')) {
+      try {
+        state.mountUsers = await api('/api/mount-users') || [];
+        populateMountUserSelect(res.name || '');
+      } catch (_) {}
+    }
     refreshAll();
   } catch (err) {
     showToast(err.message, 'error');
@@ -1070,11 +1279,17 @@ async function deleteMountUser(name) {
 async function saveUiPassword(e) {
   e.preventDefault();
   const password = document.getElementById('newUiPassword').value;
+  if (!password) {
+    // An empty value would turn authentication off; that must be a deliberate choice.
+    showToast('Enter a password first (use "Disable Password" to turn protection off)', 'error');
+    document.getElementById('newUiPassword').focus();
+    return;
+  }
   try {
-    await api('/api/settings/password', {
+    await withBusy(submitButton(e), 'Saving...', () => api('/api/settings/password', {
       method: 'POST',
       body: JSON.stringify({ password })
-    });
+    }));
     document.getElementById('newUiPassword').value = '';
     showToast(password ? 'Web UI password enabled' : 'Web UI password disabled (No Auth)', 'success');
     refreshAll();
@@ -1084,6 +1299,8 @@ async function saveUiPassword(e) {
 }
 
 async function disableUiPassword() {
+  if (state.settings.auth_enabled &&
+      !confirm('Turn off the Web UI password? Anyone who can reach this page will get full control of Samba, users and mounts.')) return;
   try {
     await api('/api/settings/password', {
       method: 'POST',
@@ -1106,6 +1323,9 @@ async function saveUiPort(e) {
     showToast('Please enter a valid port between 1 and 65535', 'error');
     return;
   }
+  const currentPort = state.settings.port || 5000;
+  if (port !== currentPort &&
+      !confirm(`Move the Web UI to port ${port}? smb-gui will restart and this page will reload at the new address.`)) return;
 
   if (btn) {
     btn.disabled = true;
@@ -1124,6 +1344,7 @@ async function saveUiPort(e) {
         window.location.href = `${window.location.protocol}//${window.location.hostname}:${port}/settings`;
       }, 1100);
     } else {
+      delete document.getElementById('portForm').dataset.dirty;
       showToast(`Web UI is already listening on port ${port}`, 'info');
       if (btn) {
         btn.disabled = false;
@@ -1156,10 +1377,11 @@ async function saveGlobalSettings(e) {
     usershare_allow_guests: g.usershare_allow_guests || 'yes'
   };
   try {
-    await api('/api/settings/global', {
+    await withBusy(submitButton(e), 'Saving...', () => api('/api/settings/global', {
       method: 'POST',
       body: JSON.stringify(payload)
-    });
+    }));
+    delete document.getElementById('globalSettingsForm').dataset.dirty;
     showToast('Global Samba settings saved & reloaded', 'success');
     refreshAll();
   } catch (err) {

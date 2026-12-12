@@ -97,6 +97,9 @@ func ValidateProfileName(name string) error {
 
 func ValidateRemoteUNC(remote string) (string, error) {
 	remote = strings.TrimSpace(strings.ReplaceAll(remote, `\`, `/`))
+	if len(remote) >= 6 && strings.EqualFold(remote[:6], "smb://") {
+		remote = "//" + remote[6:]
+	}
 	if !strings.HasPrefix(remote, "//") {
 		return "", errors.New("remote share must be a UNC path starting with //server/share")
 	}

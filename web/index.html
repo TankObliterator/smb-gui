@@ -24,7 +24,7 @@
       <form id="loginForm">
         <div class="form-group">
           <label class="form-label">Password</label>
-          <input type="password" id="loginPassword" class="form-control" placeholder="Enter UI password" required autofocus>
+          <input type="password" id="loginPassword" class="form-control" placeholder="Enter UI password" required autofocus autocomplete="current-password">
         </div>
         <button type="submit" class="btn btn-primary" style="width:100%; margin-top:6px;">Unlock Web UI</button>
       </form>
@@ -226,7 +226,7 @@
           <table>
             <thead>
               <tr>
-                <th>Share Name</th>
+                <th>Share Name / Connect</th>
                 <th>Directory Path</th>
                 <th>Mode</th>
                 <th>Guest</th>
@@ -466,7 +466,7 @@
           <form id="passwordForm">
             <div class="form-group">
               <label class="form-label">Web UI Password <span class="help-tip" data-tip="Optional password to lock this Web UI. Leave empty or click Disable to keep the Web UI passwordless.">?</span></label>
-              <input type="password" id="newUiPassword" class="form-control" placeholder="Enter password to enable auth">
+              <input type="password" id="newUiPassword" class="form-control" placeholder="Enter password to enable auth" autocomplete="new-password">
             </div>
             <div class="action-group" style="margin-top:14px;">
               <button type="submit" class="btn btn-primary">Save Password</button>
@@ -507,11 +507,12 @@
           <div class="form-grid">
             <div class="form-group">
               <label class="form-label">Share Name * <span class="help-tip" data-tip="Name of the share as it appears on the network (e.g. //server/media). Letters, numbers, dots, underscores, and hyphens only.">?</span></label>
-              <input type="text" id="shareName" class="form-control" placeholder="e.g. media" required>
+              <input type="text" id="shareName" class="form-control" placeholder="e.g. media" required maxlength="80" pattern="[A-Za-z0-9._\-]+" title="Letters, numbers, dots, underscores and hyphens only" autocomplete="off">
             </div>
             <div class="form-group">
               <label class="form-label">Directory Path * <span class="help-tip" data-tip="Local Linux folder to share on the network. Created automatically if it doesn't exist yet.">?</span></label>
-              <input type="text" id="sharePath" class="form-control" placeholder="e.g. /srv/samba/media" required>
+              <input type="text" id="sharePath" class="form-control" placeholder="e.g. /srv/samba/media" required pattern="/.*" title="Must be an absolute path starting with /" autocomplete="off">
+              <div class="form-hint">Filled in from the share name; edit it to use an existing folder.</div>
             </div>
           </div>
           <div class="form-group">
@@ -530,32 +531,31 @@
               <span>Guest Access</span>
               <span class="help-tip" data-tip="Allow anyone on the network to access this share without a username or password.">?</span>
             </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="shareBrowseable" checked>
+              <span>Visible on Network</span>
+              <span class="help-tip" data-tip="Show this share when browsing the server from Windows, macOS or Linux. Hidden shares can still be opened by typing their path.">?</span>
+            </label>
           </div>
 
-          <div class="form-grid">
-            <div class="form-group">
-              <label class="form-label">Valid Users <span class="help-tip" data-tip="Restrict this share to a specific Share User or group, or leave on All Authenticated Users.">?</span></label>
-              <select id="shareValidUsers" class="form-control">
-                <option value="">-- All Authenticated Users --</option>
-              </select>
-            </div>
+          <div class="form-group">
+            <label class="form-label">Allowed Users <span class="help-tip" data-tip="Pick which Share Users may open this share. Select none to allow every authenticated user.">?</span></label>
+            <div id="shareValidUsers" class="user-picker" data-empty="All authenticated users can access this share"></div>
+          </div>
 
-            <div class="form-group">
-              <label class="form-label">Write List (Override Read-Only) <span class="help-tip" data-tip="Grant write access to a specific user even when the share is set to Read Only.">?</span></label>
-              <select id="shareWriteList" class="form-control">
-                <option value="">-- None (Use Share Mode) --</option>
-              </select>
-            </div>
+          <div class="form-group">
+            <label class="form-label">Write List (Override Read-Only) <span class="help-tip" data-tip="Users picked here can always write, even when the share is set to Read Only.">?</span></label>
+            <div id="shareWriteList" class="user-picker" data-empty="No write overrides (share mode applies to everyone)"></div>
           </div>
 
           <div class="form-grid">
             <div class="form-group">
               <label class="form-label">Create Mask <span class="help-tip" data-tip="Linux permission mode applied to newly created files (0775 = group read/write for all share users).">?</span></label>
-              <input type="text" id="shareCreateMask" class="form-control" value="0775">
+              <input type="text" id="shareCreateMask" class="form-control" value="0775" pattern="0?[0-7]{3,4}" title="Octal permission, e.g. 0775">
             </div>
             <div class="form-group">
               <label class="form-label">Directory Mask <span class="help-tip" data-tip="Linux permission mode applied to newly created folders (0775 = group read/write for all share users).">?</span></label>
-              <input type="text" id="shareDirectoryMask" class="form-control" value="0775">
+              <input type="text" id="shareDirectoryMask" class="form-control" value="0775" pattern="0?[0-7]{3,4}" title="Octal permission, e.g. 0775">
             </div>
           </div>
         </div>
@@ -580,17 +580,19 @@
           <div class="form-grid">
             <div class="form-group">
               <label class="form-label">Remote Share (UNC Path) * <span class="help-tip" data-tip="Network path of the remote SMB share in //server/share format (e.g. //192.168.1.50/storage).">?</span></label>
-              <input type="text" id="mountRemotePath" class="form-control" placeholder="//192.168.1.50/storage" required>
+              <input type="text" id="mountRemotePath" class="form-control" placeholder="//192.168.1.50/storage" required autocomplete="off">
+              <div class="form-hint">Windows <code>\\server\share</code> and <code>smb://</code> paths are converted automatically.</div>
             </div>
             <div class="form-group">
               <label class="form-label">Local Mount Point * <span class="help-tip" data-tip="Local Linux folder where the remote share's files will appear (created automatically).">?</span></label>
-              <input type="text" id="mountLocalPoint" class="form-control" placeholder="/mnt/storage" required>
+              <input type="text" id="mountLocalPoint" class="form-control" placeholder="/mnt/storage" required pattern="/\S*" title="Absolute path starting with /, no spaces" autocomplete="off">
             </div>
           </div>
 
           <div class="form-grid">
             <div class="form-group">
-              <label class="form-label">Mount User Credential <span class="help-tip" data-tip="Select a saved Mount User credential to log into the remote server, or Guest Access.">?</span></label>
+              <label class="form-label">Mount User Credential <span class="help-tip" data-tip="Select a saved Mount User credential to log into the remote server, or Guest Access.">?</span>
+                <button type="button" class="link-btn" title="Create a new Mount User credential" onclick="openMountUserModal()">+ New</button></label>
               <select id="mountUserSelect" class="form-control">
                 <option value="">-- Guest Access (No Credentials) --</option>
               </select>
@@ -651,11 +653,11 @@
         <div class="modal-body">
           <div class="form-group">
             <label class="form-label">Username * <span class="help-tip" data-tip="Account name used to log into this server's Samba shares. Automatically creates a no-login Linux system user if needed.">?</span></label>
-            <input type="text" id="suUsername" class="form-control" placeholder="e.g. mediauser" required>
+            <input type="text" id="suUsername" class="form-control" placeholder="e.g. mediauser" required maxlength="32" pattern="[A-Za-z_][A-Za-z0-9._\-]{0,31}" title="Start with a letter or underscore; letters, numbers, dots, underscores and hyphens only" autocomplete="off">
           </div>
           <div class="form-group">
             <label class="form-label">Samba Password * <span class="help-tip" data-tip="Password used when connecting to this server's Samba shares (stored in the native smbpasswd database).">?</span></label>
-            <input type="password" id="suPassword" class="form-control" placeholder="Enter SMB password" required>
+            <input type="password" id="suPassword" class="form-control" placeholder="Enter SMB password" required autocomplete="new-password">
           </div>
         </div>
         <div class="modal-footer">
@@ -682,7 +684,7 @@
           </div>
           <div class="form-group">
             <label class="form-label">Remote SMB Password <span class="help-tip" data-tip="Password for the remote SMB user account. Required when creating a new credential; leave blank when editing to keep the current password.">?</span></label>
-            <input type="password" id="muPassword" class="form-control" placeholder="Enter remote SMB password">
+            <input type="password" id="muPassword" class="form-control" placeholder="Enter remote SMB password" autocomplete="new-password">
           </div>
           <div class="form-group">
             <label class="form-label">Domain / Workgroup (Optional) <span class="help-tip" data-tip="Active Directory domain or workgroup of the remote server (usually WORKGROUP; leave blank if unsure).">?</span></label>
