@@ -14,12 +14,48 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"smb-gui/internal/fsutil"
 )
 
 var (
 	mountMu          sync.Mutex
 	validProfileName = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	validSmbVersion  = regexp.MustCompile(`^(default|[0-9]+(\.[0-9]+){0,2})$`)
+	validOwnerID     = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	validMountOption = regexp.MustCompile(`^[^\s,#]+$`)
 )
+
+// ValidateSmbVersion checks the vers= value. It ends up inside a single fstab
+// field, so anything other than a version number would corrupt /etc/fstab.
+func ValidateSmbVersion(v string) error {
+	if v == "" || validSmbVersion.MatchString(v) {
+		return nil
+	}
+	return fmt.Errorf("invalid SMB version %q (expected e.g. 3.1.1, 3.0, 2.1)", v)
+}
+
+// smbclientProtocol maps a mount.cifs vers= value to smbclient's -m protocol name.
+// smbclient does not accept "SMB3_1_1" or "SMB2_1": it uses SMB3_11, SMB2_10, etc.
+func smbclientProtocol(vers string) string {
+	switch vers {
+	case "", "default":
+		return ""
+	case "1", "1.0":
+		return "NT1"
+	case "2", "2.0", "2.02":
+		return "SMB2_02"
+	case "2.1", "2.10":
+		return "SMB2_10"
+	case "3", "3.0", "3.00":
+		return "SMB3_00"
+	case "3.02", "3.0.2":
+		return "SMB3_02"
+	case "3.1.1", "3.11":
+		return "SMB3_11"
+	}
+	return ""
+}
 
 type MountUser struct {
 	Name        string   `json:"name"`
@@ -249,9 +285,12 @@ func SaveMountUser(credDir, profileName, username, password, domain string) (str
 		buf.WriteString(fmt.Sprintf("domain=%s\n", domain))
 	}
 
-	if err := os.WriteFile(fullPath, buf.Bytes(), 0600); err != nil {
+	if err := fsutil.WriteFileAtomic(fullPath, buf.Bytes(), 0600); err != nil {
 		return "", err
 	}
+	// Credential files hold plaintext passwords: enforce root-only even if an
+	// existing file had looser permissions.
+	_ = os.Chmod(fullPath, 0600)
 	return profileName, nil
 }
 
@@ -431,14 +470,26 @@ func buildMountOptions(m SambaMount, credDir string) (string, error) {
 		opts = append(opts, "credentials="+cpath)
 	}
 
-	if m.SmbVersion != "" {
-		opts = append(opts, "vers="+strings.TrimSpace(m.SmbVersion))
+	// Every value below is written into the options field of an /etc/fstab line.
+	// Whitespace, newlines or commas would split or add fstab fields/lines (and a
+	// corrupt fstab can leave the machine unbootable), so validate strictly.
+	if v := strings.TrimSpace(m.SmbVersion); v != "" {
+		if err := ValidateSmbVersion(v); err != nil {
+			return "", err
+		}
+		opts = append(opts, "vers="+v)
 	}
-	if m.UID != "" {
-		opts = append(opts, "uid="+strings.TrimSpace(m.UID))
+	if v := strings.TrimSpace(m.UID); v != "" {
+		if !validOwnerID.MatchString(v) {
+			return "", fmt.Errorf("invalid uid %q (use a numeric ID or a user name)", v)
+		}
+		opts = append(opts, "uid="+v)
 	}
-	if m.GID != "" {
-		opts = append(opts, "gid="+strings.TrimSpace(m.GID))
+	if v := strings.TrimSpace(m.GID); v != "" {
+		if !validOwnerID.MatchString(v) {
+			return "", fmt.Errorf("invalid gid %q (use a numeric ID or a group name)", v)
+		}
+		opts = append(opts, "gid="+v)
 	}
 
 	// Managed systemd options:
@@ -452,9 +503,18 @@ func buildMountOptions(m SambaMount, credDir string) (string, error) {
 	if m.ExtraOptions != "" {
 		for _, eo := range strings.Split(m.ExtraOptions, ",") {
 			eo = strings.TrimSpace(eo)
-			if eo != "" && !strings.ContainsAny(eo, " \t\n\r") {
-				opts = append(opts, eo)
+			if eo == "" {
+				continue
 			}
+			if !validMountOption.MatchString(eo) {
+				return "", fmt.Errorf("invalid extra mount option %q (options cannot contain spaces or '#')", eo)
+			}
+			lower := strings.ToLower(eo)
+			if strings.HasPrefix(lower, "credentials=") || strings.HasPrefix(lower, "password=") ||
+				strings.HasPrefix(lower, "pass=") || strings.HasPrefix(lower, "password2=") {
+				return "", errors.New("do not put credentials in extra options (fstab is world-readable); use a Mount User instead")
+			}
+			opts = append(opts, eo)
 		}
 	}
 	return strings.Join(opts, ","), nil
@@ -480,21 +540,14 @@ func SaveMount(fstabPath, credDir, originalMountPoint string, req SambaMount, mo
 	mountMu.Lock()
 	defer mountMu.Unlock()
 
-	if err := os.MkdirAll(mp, 0755); err != nil {
-		return "", fmt.Errorf("failed to create mount point directory %s: %w", mp, err)
-	}
-
 	existingData, err := os.ReadFile(fstabPath)
 	if err != nil && !os.IsNotExist(err) {
 		return "", err
 	}
-	if len(existingData) > 0 {
-		_ = os.WriteFile(fstabPath+".bak", existingData, 0644)
-	}
 
 	origClean := ""
-	if originalMountPoint != "" {
-		origClean = filepath.Clean(originalMountPoint)
+	if strings.TrimSpace(originalMountPoint) != "" {
+		origClean = filepath.Clean(strings.TrimSpace(originalMountPoint))
 	}
 
 	lines := strings.Split(string(existingData), "\n")
@@ -506,15 +559,18 @@ func SaveMount(fstabPath, credDir, originalMountPoint string, req SambaMount, mo
 		trimmed := strings.TrimSpace(line)
 		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
 			fields := strings.Fields(trimmed)
-			if len(fields) >= 3 && (fields[2] == "cifs" || fields[2] == "smb3") {
+			if len(fields) >= 3 {
 				entryMP := filepath.Clean(fields[1])
-				if origClean != "" && entryMP == origClean {
+				isCifs := fields[2] == "cifs" || fields[2] == "smb3"
+				if isCifs && origClean != "" && entryMP == origClean && !replaced {
 					outLines = append(outLines, newFstabLine)
 					replaced = true
 					continue
 				}
-				if origClean == "" && entryMP == mp {
-					return "", fmt.Errorf("a CIFS mount at %s already exists in /etc/fstab", mp)
+				// Refuse to create a second fstab entry for a mount point that is
+				// already in use (by another CIFS mount or by any other filesystem).
+				if entryMP == mp && entryMP != origClean {
+					return "", fmt.Errorf("an /etc/fstab entry for %s already exists", mp)
 				}
 			}
 		}
@@ -529,8 +585,22 @@ func SaveMount(fstabPath, credDir, originalMountPoint string, req SambaMount, mo
 		outLines = append(outLines, newFstabLine, "")
 	}
 
-	if err := os.WriteFile(fstabPath, []byte(strings.Join(outLines, "\n")), 0644); err != nil {
+	if err := os.MkdirAll(mp, 0755); err != nil {
+		return "", fmt.Errorf("failed to create mount point directory %s: %w", mp, err)
+	}
+	if len(existingData) > 0 {
+		_ = os.WriteFile(fstabPath+".bak", existingData, 0644)
+	}
+	if err := fsutil.WriteFileAtomic(fstabPath, []byte(strings.Join(outLines, "\n")), 0644); err != nil {
 		return "", err
+	}
+
+	// The mount moved to a new mount point: release the old one so it does not
+	// linger as an orphaned mount that is no longer in /etc/fstab.
+	if replaced && origClean != mp {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		_ = exec.CommandContext(ctx, "umount", origClean).Run()
+		cancel()
 	}
 
 	_ = exec.Command("systemctl", "daemon-reload").Run()
@@ -567,7 +637,6 @@ func DeleteMount(fstabPath, mountPoint string) error {
 	if err != nil {
 		return err
 	}
-	_ = os.WriteFile(fstabPath+".bak", existingData, 0644)
 
 	lines := strings.Split(string(existingData), "\n")
 	var outLines []string
@@ -587,7 +656,8 @@ func DeleteMount(fstabPath, mountPoint string) error {
 	}
 
 	if removed {
-		if err := os.WriteFile(fstabPath, []byte(strings.Join(outLines, "\n")), 0644); err != nil {
+		_ = os.WriteFile(fstabPath+".bak", existingData, 0644)
+		if err := fsutil.WriteFileAtomic(fstabPath, []byte(strings.Join(outLines, "\n")), 0644); err != nil {
 			return err
 		}
 		_ = exec.Command("systemctl", "daemon-reload").Run()
@@ -738,6 +808,17 @@ func TestMountConnection(remotePath, credDir, mountUser, smbVersion string) (str
 		return "", err
 	}
 
+	mountUser = strings.TrimSpace(mountUser)
+	smbVersion = strings.TrimSpace(smbVersion)
+	if mountUser != "" {
+		if err := ValidateProfileName(mountUser); err != nil {
+			return "", err
+		}
+	}
+	if err := ValidateSmbVersion(smbVersion); err != nil {
+		return "", err
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 
@@ -753,8 +834,10 @@ func TestMountConnection(remotePath, credDir, mountUser, smbVersion string) (str
 		args = append(args, "-N")
 	}
 
-	if smbVersion != "" {
-		args = append(args, "-m", "SMB"+strings.ReplaceAll(smbVersion, ".", "_"))
+	if proto := smbclientProtocol(smbVersion); proto != "" {
+		// Pin both the minimum and maximum protocol so the test really uses the
+		// requested version (like vers= does for the actual mount).
+		args = append(args, "-m", proto, "--option=client min protocol="+proto)
 	}
 	args = append(args, "-c", "quit")
 
@@ -847,7 +930,7 @@ func EnsureFstabSystemdOptions(fstabPath, credDir string) error {
 
 	if changed {
 		_ = os.WriteFile(fstabPath+".bak", data, 0644)
-		if err := os.WriteFile(fstabPath, []byte(strings.Join(outLines, "\n")), 0644); err != nil {
+		if err := fsutil.WriteFileAtomic(fstabPath, []byte(strings.Join(outLines, "\n")), 0644); err != nil {
 			return err
 		}
 		_ = exec.Command("systemctl", "daemon-reload").Run()
