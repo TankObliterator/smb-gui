@@ -65,7 +65,10 @@ func isRelevantCodeFile(relPath string) bool {
 		strings.HasPrefix(base, ".") ||
 		strings.HasPrefix(lower, ".github/") ||
 		strings.HasPrefix(lower, "docs/") ||
-		lower == "version" {
+		lower == "version" ||
+		// Tests are not part of the running binary (and top-level ones are not even
+		// embedded), so they must not count as an update.
+		strings.HasSuffix(lower, "_test.go") {
 		return false
 	}
 

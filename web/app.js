@@ -1416,6 +1416,12 @@ async function checkForUpdates() {
     const res = await api('/api/settings/update/check', { method: 'POST' });
     statusEl.style.color = 'var(--text-secondary)';
     statusEl.textContent = res.message;
+    if (res.update_available && res.changed_files && res.changed_files.length) {
+      const list = document.createElement('div');
+      list.style.cssText = 'margin-top:6px; font-size:0.76rem; color:var(--text-muted);';
+      list.textContent = 'Changed: ' + res.changed_files.join(', ');
+      statusEl.appendChild(list);
+    }
     if (res.update_available) {
       if (badgeEl) {
         badgeEl.className = 'badge badge-warning';
