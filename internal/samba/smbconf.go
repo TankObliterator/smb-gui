@@ -119,9 +119,6 @@ func ValidateSharePath(p string) error {
 		return err
 	}
 	clean := filepath.Clean(p)
-	if clean == "/" {
-		return errors.New("cannot share the root filesystem /")
-	}
 	forbidden := []string{"/etc", "/proc", "/sys", "/dev", "/boot", "/bin", "/sbin", "/usr/bin", "/usr/sbin",
 		"/root", "/run", "/lib", "/lib32", "/lib64", "/libx32", "/usr/lib", "/var/lib/samba"}
 	for _, f := range forbidden {
@@ -340,6 +337,8 @@ func ListShares(confPath string) ([]Share, error) {
 // Samba users have write permissions regardless of when their account was created.
 func EnsureSharePermissions(dirPath string) {
 	clean := filepath.Clean(strings.TrimSpace(dirPath))
+	// "/" is allowed as a share path, but its permissions are never touched: the
+	// recursive chgrp/chmod below would rewrite ownership of the entire filesystem.
 	if clean == "" || clean == "/" || clean == "." || !filepath.IsAbs(clean) {
 		return
 	}

@@ -40,13 +40,13 @@ func TestSaveGlobalSettingsRejectsInjection(t *testing.T) {
 }
 
 func TestValidateSharePath(t *testing.T) {
-	bad := []string{"/", "//", "/etc", "/etc/samba", "/root", "/root/x", "/proc/1", "/var/lib/samba/private", "relative/path"}
+	bad := []string{"/etc", "/etc/samba", "/root", "/root/x", "/proc/1", "/var/lib/samba/private", "relative/path"}
 	for _, p := range bad {
 		if err := ValidateSharePath(p); err == nil {
 			t.Errorf("path %q should be rejected", p)
 		}
 	}
-	good := []string{"/srv/samba/media", "/mnt/data", "/home/alice/share"}
+	good := []string{"/", "//", "/srv/samba/media", "/mnt/data", "/home/alice/share"}
 	for _, p := range good {
 		if err := ValidateSharePath(p); err != nil {
 			t.Errorf("path %q should be accepted: %v", p, err)
