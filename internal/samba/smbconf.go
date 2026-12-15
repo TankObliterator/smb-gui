@@ -118,14 +118,6 @@ func ValidateSharePath(p string) error {
 	if err := validateConfValue("share path", p); err != nil {
 		return err
 	}
-	clean := filepath.Clean(p)
-	forbidden := []string{"/etc", "/proc", "/sys", "/dev", "/boot", "/bin", "/sbin", "/usr/bin", "/usr/sbin",
-		"/root", "/run", "/lib", "/lib32", "/lib64", "/libx32", "/usr/lib", "/var/lib/samba"}
-	for _, f := range forbidden {
-		if clean == f || strings.HasPrefix(clean, f+"/") {
-			return fmt.Errorf("cannot share sensitive system directory %s", f)
-		}
-	}
 	return nil
 }
 
@@ -352,6 +344,15 @@ func EnsureSharePermissions(dirPath string) {
 	}
 	if broad[clean] {
 		return
+	}
+	// System directories may be shared, but their ownership and permissions must
+	// never be rewritten (e.g. group-writable /etc/shadow or /etc/sudoers would be
+	// a privilege escalation, and changed modes break sudo, sshd and boot).
+	for _, sys := range []string{"/etc", "/proc", "/sys", "/dev", "/boot", "/bin", "/sbin",
+		"/usr", "/root", "/run", "/lib", "/lib32", "/lib64", "/libx32", "/var/lib", "/var/log"} {
+		if clean == sys || strings.HasPrefix(clean, sys+"/") {
+			return
+		}
 	}
 	info, err := os.Stat(clean)
 	if err != nil || !info.IsDir() {
